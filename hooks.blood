@@ -1,0 +1,621 @@
+namespace dramaticdoors
+
+// Server rules. A tall door is three blocks that must stay together. Breaking, losing the floor or
+// any other change only notes the column; the next server tick checks it, after every write and
+// every event of this tick is done. So the door gives exactly one item however it goes.
+
+priv const EV_FLAG_SNEAKING: u32 = 1u32 << 0u32
+priv const OFFHAND_SLOT: u16 = 40u16
+/// Vanilla's chance that a random tick tries to oxidize copper.
+priv const WEATHER_CHANCE: f64 = 0.05688889
+
+/// A column of a tall door to check.
+@derive(Copy)
+priv struct Check {
+    pub at: Pos
+    pub material: u32
+    /// Gives no item: broken in creative, or without the tool it needs.
+    pub quiet: bool
+}
+
+/// A placed door whose redstone signal is not known yet.
+@derive(Copy)
+priv struct Power {
+    pub at: Pos
+    pub ticks: u32
+}
+
+/// A door a mob opened, to close behind it.
+@derive(Copy)
+priv struct Opened {
+    pub at: Pos
+    pub mob: u64
+}
+
+/// The last right click of a player holding one of our doors, for the hinge of the next one placed.
+@derive(Copy)
+priv struct Click {
+    pub player: u32
+    pub face: u8
+    pub x: f64
+    pub z: f64
+}
+
+priv struct Server {
+    pub checks: Vec<Check>
+    pub power: Vec<Power>
+    pub opened: Vec<Opened>
+    pub clicks: Vec<Click>
+}
+
+priv fn server_new() -> std.Box<Server> {
+    std.Box.new<Server>(Server { checks: Vec.new<Check>(), power: Vec.new<Power>(), opened: Vec.new<Opened>(), clicks: Vec.new<Click>() })
+}
+
+priv fn claim() -> Option<marrow.StateLease<std.Box<Server>>> needs { marrow.Core } {
+    marrow.state_claim_server<std.Box<Server>>() { server_new() }
+}
+
+/// Forgets what was noted about the last world.
+pub fn on_world_load() needs { marrow.Core } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let s: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    s[0u64].checks.clear()
+    s[0u64].power.clear()
+    s[0u64].opened.clear()
+    s[0u64].clicks.clear()
+}
+
+/// Frees the state of the mod.
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop_server<std.Box<Server>>()
+    marrow.state_drop_client<std.Box<Screen>>()
+}
+
+priv fn block_sounds() -> u16 {
+    marrow.encode_client_sound_flags(marrow.SOUND_SOURCE_BLOCKS, false) ?? 0u16
+}
+
+priv fn centre(p: Pos) -> marrow.Vec3d {
+    marrow.Vec3d { x: p.x.to_f64() + 0.5, y: p.y.to_f64() + 0.5, z: p.z.to_f64() + 0.5 }
+}
+
+priv fn dice(p: Pos) -> prim.SplitMix64 needs { marrow.Core } {
+    let w: prim.ByteWriter = prim.ByteWriter.new()
+    w.push_i32_le(p.dim)
+    w.push_i32_le(p.x)
+    w.push_i32_le(p.y)
+    w.push_i32_le(p.z)
+    w.push_u64_le(marrow.Core.tick())
+    let bytes: Vec<u8> = w.into_vec()
+    prim.SplitMix64.new(std.hash.xxh64(bytes.view_of(), marrow.Core.rng_seed()))
+}
+
+priv fn unit(mut rng: prim.SplitMix64) -> f64 { (rng.next_u64() >> 11u64).to_f64() / 9007199254740992.0 }
+
+priv fn sound(id: str, p: Pos) needs { marrow.Core, marrow.WorldWrite } {
+    let rng: prim.SplitMix64 = dice(p)
+    let pitch: f32 = 0.9f32 + (unit(mut rng) * 0.1).to_f32()
+    marrow.WorldWrite.play_sound(prim.id_hash_full(id), 0u64, p.dim, centre(p), 1.0f32, pitch, block_sounds())
+}
+
+priv fn facts(p: Pos) -> u32 needs { marrow.WorldRead } {
+    let states: [u32; 1] = [marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)]
+    let out: [marrow.BlockFacts; 1] = [marrow.block_facts_empty()]
+    let _: u32 = marrow.WorldRead.block_facts(states, mut out)
+    out[0u64].flags
+}
+
+priv fn holds_water(p: Pos) -> bool needs { marrow.WorldRead } {
+    let f: u32 = facts(p)
+    (f & marrow.BLOCK_FLUID_WATER) != 0u32 && (f & marrow.BLOCK_FLUID_SOURCE) != 0u32
+}
+
+priv fn sturdy_floor(p: Pos) -> bool needs { marrow.WorldRead } { (facts(up(p, -1i32)) & marrow.BLOCK_STURDY_UP) != 0u32 }
+
+/// Whether the block of a door at `at` is block `i` of a door of this material.
+priv fn part(at: Pos, material: u32, i: u8) -> Option<Door> needs { marrow.WorldRead } {
+    let .Some(d) = read(up(at, i.to_i32())) else { return .None }
+    if d.tall && d.material == material && d.third == i { .Some(d) } else { .None }
+}
+
+/// Lowest block of the door that the block at `p` belongs to.
+priv fn base_of(p: Pos, d: Door) -> Pos { up(p, -d.third.to_i32()) }
+
+priv fn heights(d: Door) -> u8 { if d.tall { 3u8 } else { 1u8 } }
+
+/// The blocks of the door with its lowest at `base`.
+priv fn blocks(base: Pos, d: Door) -> Vec<(Pos, Door)> needs { marrow.WorldRead } {
+    let out: Vec<(Pos, Door)> = Vec.new<(Pos, Door)>()
+    for i in 0u8..heights(d) {
+        let p: Pos = up(base, i.to_i32())
+        if read(p) is .Some(other) {
+            if other.material == d.material && other.tall == d.tall && other.third == i { out.push((p, other)) }
+        }
+    }
+    out
+}
+
+priv fn powered(base: Pos, d: Door) -> bool needs { marrow.WorldRead } {
+    for entry in blocks(base, d) {
+        let (_, b) = entry
+        if b.powered { return true }
+    }
+    false
+}
+
+priv fn swing(base: Pos, d: Door, open: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for entry in blocks(base, d) {
+        let (p, b) = entry
+        let next: Door = b
+        next.open = open
+        write(p, next, marrow.SET_BLOCK_UPDATE_CLIENTS)
+    }
+}
+
+/// Opens or closes a door with its sound. With the double door option, the door next to it that
+/// mirrors it moves too, unless it has a signal or `player` (0 for none) may not use it.
+priv fn set_open(base: Pos, d: Door, open: bool, player: u32) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    if marrow.cfg_bool("double_doors", false) {
+        let beside: u8 = if d.right { (d.facing + 3u8) % 4u8 } else { (d.facing + 1u8) % 4u8 }
+        let at: Pos = toward(base, beside)
+        if read(at) is .Some(other) {
+            if other.material == d.material && other.tall == d.tall && other.third == 0u8 && other.facing == d.facing
+                && other.right != d.right && other.open != open && !powered(at, other)
+                && (player == 0u32 || marrow.WorldRead.player_may_interact(player, at.dim, at.x, at.y, at.z)) {
+                swing(at, other, open)
+            }
+        }
+    }
+    swing(base, d, open)
+    sound(door_sound(d.material, open), base)
+}
+
+// ---- right click
+
+priv fn held_slot(player: u32, hand: u8) -> u16 needs { marrow.WorldRead } {
+    if hand == 1u8 { OFFHAND_SLOT } else { std.num.min(marrow.WorldRead.player_selected_slot(player.to_u64()), 8u32).to_u16() }
+}
+
+priv fn use_one(player: u32, slot: u16) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let held: marrow.StackHandle = marrow.WorldRead.player_slot_get(player, slot)
+    if held.amount <= 0i64 { return }
+    let next: marrow.StackHandle = if held.amount > 1i64 {
+        marrow.StackHandle { key: held.key, amount: held.amount - 1i64, aux_val: held.aux_val }
+    } else {
+        marrow.stack_handle_empty()
+    }
+    let _: bool = marrow.WorldWrite.set_player_slot(player, slot, next)
+}
+
+/// Gives every block of the door another material.
+priv fn change(base: Pos, d: Door, material: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for entry in blocks(base, d) {
+        let (p, b) = entry
+        let next: Door = b
+        next.material = material
+        write(p, next, marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_KNOWN_SHAPE)
+    }
+}
+
+priv fn particles(base: Pos, d: Door, id: str) needs { marrow.WorldWrite } {
+    let height: f64 = heights(d).to_f64()
+    let at: marrow.Vec3d = marrow.Vec3d { x: base.x.to_f64() + 0.5, y: base.y.to_f64() + height * 0.5, z: base.z.to_f64() + 0.5 }
+    let spread: marrow.Vec3d = marrow.Vec3d { x: 0.3, y: height * 0.3, z: 0.3 }
+    let _: bool = marrow.WorldWrite.spawn_particle(base.dim, prim.id_hash_full(id), at, spread, 0.0f32, 10u32 * heights(d).to_u32(), 0u64, 0u32)
+}
+
+/// Sneaking with honeycomb or an axe on copper: wax, scrape or take the wax off.
+priv fn work(ev: marrow.EventContext, base: Pos, d: Door) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if !is_copper(d.material) { return }
+    let honey: bool = ev.item_hash == prim.id_hash_full("minecraft:honeycomb")
+    let axe: bool = !honey && marrow.Data.tag_has(prim.id_hash_full("minecraft:axes"), resource.key_from_bits(ev.item_hash))
+    let next: u32 = if honey && !is_waxed(d.material) {
+        d.material + 4u32
+    } else if axe && is_waxed(d.material) {
+        d.material - 4u32
+    } else if axe && stage(d.material) > 0u32 {
+        d.material - 1u32
+    } else {
+        return
+    }
+    if !marrow.WorldRead.player_may_interact(ev.player_id, base.dim, base.x, base.y, base.z) { return }
+    marrow.Core.cancel_event()
+    change(base, d, next)
+    let creative: bool = marrow.WorldRead.player_vitals(ev.player_id) is .Some(v) && v.game_mode == marrow.GAME_MODE_CREATIVE
+    if honey {
+        sound("minecraft:item.honeycomb.wax_on", base)
+        particles(base, d, "minecraft:wax_on")
+        if !creative { use_one(ev.player_id, held_slot(ev.player_id, ev.hand)) }
+    } else {
+        sound(if is_waxed(d.material) { "minecraft:item.axe.wax_off" } else { "minecraft:item.axe.scrape" }, base)
+        particles(base, d, if is_waxed(d.material) { "minecraft:wax_off" } else { "minecraft:scrape" })
+        let _: marrow.ItemDamageResult = marrow.WorldWrite.damage_player_item(ev.player_id, held_slot(ev.player_id, ev.hand), 1u32)
+    }
+}
+
+priv fn is_door_item(item: u64) -> bool {
+    if item == 0u64 { return false }
+    for i in 0u32..DOORS {
+        if item == content.id_hash(NS, door_path(i / 2u32, i % 2u32 == 1u32)) { return true }
+    }
+    false
+}
+
+/// Keeps where a player with one of our doors clicked: the hinge of a door placed in the middle of
+/// nothing follows the half of the block that was clicked.
+priv fn remember_click(ev: marrow.EventContext) needs { marrow.Core } {
+    if !is_door_item(ev.item_hash) { return }
+    let .Some(hit) = marrow.Core.event_hit() else { return }
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let s: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    let click: Click = Click { player: ev.player_id, face: ev.face, x: ev.x.to_f64() + hit.hit_x.to_f64(), z: ev.z.to_f64() + hit.hit_z.to_f64() }
+    for i in 0u64..s[0u64].clicks.len() {
+        if s[0u64].clicks[i].player == ev.player_id {
+            s[0u64].clicks[i] = click
+            return
+        }
+    }
+    if s[0u64].clicks.len() >= 256u64 { s[0u64].clicks.clear() }
+    s[0u64].clicks.push(click)
+}
+
+/// Opens and closes doors by hand, waxes and scrapes copper ones.
+pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 { return }
+    remember_click(ev)
+    let p: Pos = Pos { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }
+    let .Some(d) = read(p) else { return }
+    if marrow.WorldRead.player_vitals(ev.player_id) is .Some(v) && v.game_mode == marrow.GAME_MODE_SPECTATOR { return }
+    let base: Pos = base_of(p, d)
+    // A sneaking player with something in either hand uses the item, not the door.
+    if (ev.flags & EV_FLAG_SNEAKING) != 0u32 && (ev.item_hash != 0u64 || hands_full(ev.player_id)) {
+        work(ev, base, d)
+        return
+    }
+    if d.material == IRON { return }
+    if !marrow.WorldRead.player_may_interact(ev.player_id, ev.dim, ev.x, ev.y, ev.z) { return }
+    marrow.Core.cancel_event()
+    set_open(base, d, !d.open, ev.player_id)
+}
+
+priv fn hands_full(player: u32) -> bool needs { marrow.WorldRead } {
+    marrow.WorldRead.player_slot_get(player, held_slot(player, 0u8)).amount > 0i64
+        || marrow.WorldRead.player_slot_get(player, OFFHAND_SLOT).amount > 0i64
+}
+
+// ---- placing
+
+priv fn placement_allowed(ev: marrow.BlockHookEvent, p: Pos) -> bool needs { marrow.WorldRead } {
+    if !sturdy_floor(p) { return false }
+    if marrow.WorldRead.world_info(p.dim) is .Some(w) {
+        if p.y + 2i32 >= w.min_y + w.height { return false }
+    }
+    for dy in 1i32..3i32 {
+        let above: Pos = up(p, dy)
+        if (facts(above) & marrow.BLOCK_REPLACEABLE) == 0u32 { return false }
+    }
+    true
+}
+
+priv fn full(p: Pos) -> bool needs { marrow.WorldRead } { (facts(p) & marrow.BLOCK_FULL_CUBE) != 0u32 }
+
+priv fn same_beside(p: Pos, d: Door) -> bool needs { marrow.WorldRead } {
+    read(p) is .Some(o) && o.material == d.material && o.tall == d.tall && o.third == 0u8
+}
+
+/// Upstream's `getHinge`: away from a door of the same kind, towards solid blocks, and else the
+/// side of the block that was clicked.
+priv fn hinge_right(p: Pos, d: Door, click: Option<Click>) -> bool needs { marrow.WorldRead } {
+    let left_at: Pos = toward(p, (d.facing + 3u8) % 4u8)
+    let right_at: Pos = toward(p, (d.facing + 1u8) % 4u8)
+    let score: i32 = 0i32
+    for dy in 0i32..(if d.tall { 2i32 } else { 1i32 }) {
+        if full(up(left_at, dy)) { score -= 1i32 }
+        if full(up(right_at, dy)) { score += 1i32 }
+    }
+    let left_door: bool = same_beside(left_at, d)
+    let right_door: bool = same_beside(right_at, d)
+    if (left_door && !right_door) || score > 0i32 { return true }
+    if (right_door && !left_door) || score < 0i32 { return false }
+    let .Some(c) = click else { return false }
+    let dx: f64 = c.x - p.x.to_f64()
+    let dz: f64 = c.z - p.z.to_f64()
+    let left: bool = if d.facing == 3u8 {
+        !(dz < 0.5)
+    } else if d.facing == 1u8 {
+        !(dz > 0.5)
+    } else if d.facing == 0u8 {
+        !(dx > 0.5)
+    } else {
+        !(dx < 0.5)
+    }
+    !left
+}
+
+/// Turns a placed door the way upstream does, adds its upper blocks and notes its redstone signal.
+pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    // Commands and structures have no item, and keep the state they asked for.
+    if ev.player_id == 0u32 || ev.item_hash == 0u64 || ev.item_hash != ev.block_hash { return }
+    let p: Pos = Pos { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }
+    let .Some(found) = read(p) else { return }
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let s: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    let click: Option<Click> = .None
+    for i in 0u64..s[0u64].clicks.len() {
+        if s[0u64].clicks[i].player == ev.player_id { click = .Some(s[0u64].clicks[i]) }
+    }
+    let d: Door = found
+    // The host turns a placed block towards the player. A door faces the way the player looks.
+    d.facing = (found.facing + 2u8) % 4u8
+    d.right = hinge_right(p, d, click)
+    // A short door set against the side of a block sits on that side of the block.
+    if !d.tall && click is .Some(c) {
+        let against: u8 = if c.face == 2u8 { 0u8 } else if c.face == 3u8 { 2u8 } else if c.face == 4u8 { 3u8 } else if c.face == 5u8 { 1u8 } else { 4u8 }
+        if against == found.facing {
+            d.facing = found.facing
+            d.right = !d.right
+        }
+    }
+    d.open = false
+    d.powered = false
+    let waterlog: bool = marrow.cfg_bool("waterloggable_doors", true)
+    d.wet = waterlog && found.wet
+    // Where the player may not build above, the lower block goes again in the next tick.
+    for i in 1u8..heights(d) {
+        let above: Pos = up(p, i.to_i32())
+        if !marrow.WorldRead.player_may_interact(ev.player_id, above.dim, above.x, above.y, above.z) {
+            let creative: bool = marrow.WorldRead.player_vitals(ev.player_id) is .Some(v) && v.game_mode == marrow.GAME_MODE_CREATIVE
+            s[0u64].checks.push(Check { at: p, material: d.material, quiet: creative })
+            return
+        }
+    }
+    for i in 1u8..heights(d) {
+        let above: Door = d
+        above.third = i
+        above.wet = waterlog && holds_water(up(p, i.to_i32()))
+        write(up(p, i.to_i32()), above, marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS)
+    }
+    write(p, d, marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS)
+    if d.tall { s[0u64].checks.push(Check { at: p, material: d.material, quiet: false }) }
+    s[0u64].power.push(Power { at: p, ticks: 0u32 })
+}
+
+// ---- breaking
+
+/// Notes the column of a tall door a player breaks. The next tick sees whether it really went.
+pub fn on_block_break() needs { marrow.Core, marrow.WorldRead } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let p: Pos = Pos { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }
+    let committed: bool = (ev.flags & marrow.EV_FLAG_COMMITTED) != 0u32
+    let found: Option<Door> = if door_of(ev.block_state_id) is .Some(d) { .Some(d) } else { read(p) }
+    let .Some(d) = found else { return }
+    if !d.tall { return }
+    let by_hand: bool = !committed && ev.player_id != 0u32
+    let creative: bool = (ev.flags & marrow.EV_FLAG_CREATIVE) != 0u32
+    let tool: bool = is_wood(d.material) || (ev.flags & marrow.EV_FLAG_CAN_HARVEST) != 0u32
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let s: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    s[0u64].checks.push(Check { at: base_of(p, d), material: d.material, quiet: by_hand && (creative || !tool) })
+}
+
+priv fn remove(p: Pos, d: Door) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let state: u32 = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
+    let _: bool = marrow.WorldWrite.level_event(p.dim, marrow.LEVEL_EVENT_DESTROY_BLOCK, p.x, p.y, p.z, state)
+    let water: u32 = if d.wet { marrow.WorldRead.block_state_id("minecraft:water") ?? 0u32 } else { 0u32 }
+    let flags: u32 = marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_SUPPRESS_DROPS
+    let _: bool = marrow.WorldWrite.set_block_flags(p.dim, p.x, p.y, p.z, water, flags)
+}
+
+/// A whole door on a sturdy floor stays. Otherwise the rest of it goes, and if its lower block was
+/// still there, that is where the one item comes from. A lower block that is gone gave its own.
+priv fn check(c: Check, quiet: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !marrow.WorldRead.is_loaded(c.at.dim, c.at.x >> 4i32, c.at.z >> 4i32) { return }
+    let found: Vec<(Pos, Door)> = Vec.new<(Pos, Door)>()
+    let lower: bool = false
+    for i in 0u8..3u8 {
+        if part(c.at, c.material, i) is .Some(d) {
+            found.push((up(c.at, i.to_i32()), d))
+            if i == 0u8 { lower = true }
+        }
+    }
+    if found.is_empty() || (found.len() == 3u64 && sturdy_floor(c.at)) { return }
+    for entry in found {
+        let (p, d) = entry
+        remove(p, d)
+    }
+    if lower && !quiet {
+        let item: resource.ResourceStack = resource.ResourceStack {
+            key: resource.key_from_bits(content.id_hash(NS, door_path(c.material, true)))
+            amount: 1i64
+        }
+        let _: ai.EntityId = marrow.WorldWrite.drop_item(c.at.dim, centre(c.at), item)
+    }
+}
+
+// ---- redstone
+
+/// Gives one block its signal. The door follows when the signal of the whole door changes.
+priv fn apply_power(p: Pos, d: Door, on: bool) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    if on == d.powered { return }
+    let base: Pos = base_of(p, d)
+    let before: bool = powered(base, d)
+    let next: Door = d
+    next.powered = on
+    write(p, next, marrow.SET_BLOCK_UPDATE_CLIENTS)
+    let after: bool = powered(base, d)
+    if before == after { return }
+    if read(base) is .Some(lower) {
+        if lower.material == d.material && lower.open != after { set_open(base, lower, after, 0u32) }
+    }
+}
+
+// ---- mobs
+
+priv fn opens_doors(kind: u64) -> bool {
+    kind == prim.id_hash_full("minecraft:villager") || kind == prim.id_hash_full("minecraft:piglin")
+        || kind == prim.id_hash_full("minecraft:witch")
+}
+
+priv fn mob_at(p: Pos, d: Door, mob: u64) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    if d.open || d.material == IRON { return }
+    let .Some(info) = marrow.WorldRead.entity_get(ai.EntityId { bits: mob }) else { return }
+    if !opens_doors(info.type_hash) { return }
+    let base: Pos = base_of(p, d)
+    // Only a mob in front of the doorway, not one that brushes the edge on its way past.
+    let off: f64 = if d.facing % 2u8 == 0u8 { info.pos.x - base.x.to_f64() - 0.5 } else { info.pos.z - base.z.to_f64() - 0.5 }
+    if std.f64.abs(off) > 0.45 { return }
+    set_open(base, d, true, 0u32)
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let s: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    s[0u64].opened.push(Opened { at: base, mob: mob })
+}
+
+/// Whether the mob is still in or beside the doorway.
+priv fn still_there(o: Opened) -> bool needs { marrow.WorldRead } {
+    let .Some(info) = marrow.WorldRead.entity_get(ai.EntityId { bits: o.mob }) else { return false }
+    let dx: f64 = info.pos.x - o.at.x.to_f64() - 0.5
+    let dz: f64 = info.pos.z - o.at.z.to_f64() - 0.5
+    info.dim == o.at.dim && dx * dx + dz * dz < 1.7 && std.f64.abs(info.pos.y - o.at.y.to_f64()) < 2.5
+}
+
+// ---- weathering
+
+/// Oxidation of a vanilla block that weathers, `.None` for any other block, waxed ones included.
+priv fn vanilla_stage(name: str) -> Option<u32> {
+    if !name.starts_with("minecraft:") { return .None }
+    let at: u64 = name.find("[") catch { NotFound { .. } => name.len() }
+    let path: str = name[10u64..at].clone()
+    let level: u32 = 0u32
+    for (prefix, n) in [("exposed_", 1u32), ("weathered_", 2u32), ("oxidized_", 3u32)] {
+        if path.starts_with(prefix) {
+            path = path[prefix.len()..path.len()].clone()
+            level = n
+        }
+    }
+    let kinds: Vec<str> = "copper_block cut_copper cut_copper_stairs cut_copper_slab chiseled_copper copper_grate copper_bulb copper_door copper_trapdoor copper_bars copper_chain copper_lantern copper_chest copper_golem_statue lightning_rod".split(" ")
+    if kinds.contains(path) || (level > 0u32 && path == "copper") { .Some(level) } else { .None }
+}
+
+priv fn stage_of(state: u32) -> Option<u32> needs { marrow.WorldRead } {
+    let buf: [u8; 160] = [0u8; 160]
+    let n: i64 = marrow.WorldRead.block_state_name(state, mut buf)
+    if n <= 0i64 || n > 160i64 { return .None }
+    let name: str = std.text.from_utf8_lossy(buf[0u64..n.to_u64()])
+    if parse_state(name) is .Some(d) {
+        return if is_copper(d.material) && !is_waxed(d.material) { .Some(stage(d.material)) } else { .None }
+    }
+    vanilla_stage(name)
+}
+
+/// Vanilla's `changeOverTime`: less oxidized copper within four steps holds it back, more oxidized
+/// copper makes it likelier.
+priv fn weather(p: Pos, d: Door) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    // Only the lower block of a door oxidizes, and takes the others with it.
+    if !is_copper(d.material) || is_waxed(d.material) || stage(d.material) >= 3u32 || d.third != 0u8 { return }
+    let rng: prim.SplitMix64 = dice(p)
+    if unit(mut rng) >= WEATHER_CHANCE { return }
+    let own: u32 = stage(d.material)
+    let same: f64 = 0.0
+    let older: f64 = 0.0
+    for dx in -4i32..5i32 {
+        for dy in -4i32..5i32 {
+            for dz in -4i32..5i32 {
+                let steps: i32 = std.i32.abs(dx) + std.i32.abs(dy) + std.i32.abs(dz)
+                if steps == 0i32 || steps > 4i32 { continue }
+                if stage_of(marrow.WorldRead.get_block(p.dim, p.x + dx, p.y + dy, p.z + dz)) is .Some(other) {
+                    if other < own { return }
+                    if other > own { older += 1.0 } else { same += 1.0 }
+                }
+            }
+        }
+    }
+    let share: f64 = (older + 1.0) / (older + same + 1.0)
+    let chance: f64 = share * share * (if own == 0u32 { 0.75 } else { 1.0 })
+    if unit(mut rng) < chance { change(p, d, d.material + 1u32) }
+}
+
+// ---- block events
+
+/// Room for a tall door, redstone, the floor under a door, mobs at a closed door and oxidation.
+pub fn on_block_event() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Some(ev) = marrow.WorldWrite.block_event() else { return }
+    let p: Pos = Pos { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }
+    if ev.kind == marrow.BEV_PLACE_CHECK {
+        if !placement_allowed(ev, p) { let _: bool = marrow.WorldWrite.block_event_reply(marrow.BEV_REPLY_CANCEL, 0u32, 0u32) }
+        return
+    }
+    let .Some(d) = read(p) else { return }
+    if ev.kind == marrow.BEV_NEIGHBOR_CHANGED {
+        apply_power(p, d, ev.aux > 0u8)
+        if !d.tall { return }
+        let .Some(lease) = claim() else { return }
+        defer marrow.state_release<std.Box<Server>>(move lease)
+        let s: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+        s[0u64].checks.push(Check { at: base_of(p, d), material: d.material, quiet: false })
+    } else if ev.kind == marrow.BEV_ENTITY_INSIDE {
+        mob_at(p, d, ev.entity_id)
+    } else if ev.kind == marrow.BEV_RANDOM_TICK {
+        weather(p, d)
+    }
+}
+
+/// Works off what the events of the last tick noted. Does nothing while nothing is noted.
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let s: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+
+    if !s[0u64].checks.is_empty() {
+        let checks: Vec<Check> = std.mem.take(mut s[0u64].checks)
+        for i in 0u64..checks.len() {
+            let c: Check = checks[i]
+            let quiet: bool = false
+            let done: bool = false
+            for j in 0u64..checks.len() {
+                if checks[j].at == c.at && checks[j].material == c.material {
+                    if j < i { done = true }
+                    if checks[j].quiet { quiet = true }
+                }
+            }
+            if !done { check(c, quiet) }
+        }
+    }
+
+    if !s[0u64].power.is_empty() {
+        let waiting: Vec<Power> = std.mem.take(mut s[0u64].power)
+        for w in waiting {
+            if read(w.at) is .Some(d) {
+                // The host answers 0 the first time it is asked, and watches the position from then on.
+                for i in 0u8..heights(d) {
+                    let at: Pos = up(w.at, i.to_i32())
+                    let signal: u8 = marrow.WorldRead.redstone_get(at.dim, at.x, at.y, at.z)
+                    if w.ticks >= 2u32 && signal > 0u8 {
+                        if read(at) is .Some(b) { apply_power(at, b, true) }
+                    }
+                }
+                if w.ticks < 2u32 { s[0u64].power.push(Power { at: w.at, ticks: w.ticks + 1u32 }) }
+            }
+        }
+    }
+
+    if !s[0u64].opened.is_empty() && marrow.Core.tick() % 5u64 == 0u64 {
+        let opened: Vec<Opened> = std.mem.take(mut s[0u64].opened)
+        for o in opened {
+            if still_there(o) {
+                s[0u64].opened.push(o)
+                continue
+            }
+            if read(o.at) is .Some(d) {
+                if d.open && d.third == 0u8 && !powered(o.at, d) { set_open(o.at, d, false, 0u32) }
+            }
+        }
+    }
+}

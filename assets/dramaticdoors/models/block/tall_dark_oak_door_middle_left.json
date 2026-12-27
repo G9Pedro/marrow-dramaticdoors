@@ -1,0 +1,7 @@
+{
+  "parent": "dramaticdoors:block/door_middle_left",
+  "textures": {
+    "middle": "minecraft:block/dark_oak_door_top",
+    "particle": "minecraft:block/dark_oak_door_top"
+  }
+}

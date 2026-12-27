@@ -1,0 +1,71 @@
+namespace dramaticdoors
+
+// The settings screen: upstream's waterlogging option and the double door option.
+
+/// Local screen id of the settings screen ("DD").
+pub const CONFIG_SCREEN: u16 = 0x4444u16
+
+priv struct Screen {
+    pub ui: kit_vanilla.ConfigScreenState
+}
+
+priv fn claim_screen() -> Option<marrow.StateLease<std.Box<Screen>>> needs { marrow.Core } {
+    marrow.state_claim_client<std.Box<Screen>>() { std.Box.new<Screen>(Screen { ui: kit_vanilla.ConfigScreenState.new("dramaticdoors.cfg", "config.dramaticdoors.title") }) }
+}
+
+priv fn field(mut s: content.CfgSchema, key: str, def: str) {
+    content.CfgSchema.add(mut s, content.CfgField {
+        key: key.clone(), label: "config.dramaticdoors.$key", comment: "config.dramaticdoors.$key.tooltip",
+        scope: .Server, kind: .Bool, min_i: 0i64, max_i: 0i64, min_f: 0.0, max_f: 0.0,
+        def_str: def.clone(), choices: Vec.new<str>(),
+    })
+}
+
+/// The options and their defaults.
+pub fn config_schema() -> content.CfgSchema {
+    let s: content.CfgSchema = content.CfgSchema.new()
+    field(mut s, "waterloggable_doors", "true")
+    field(mut s, "double_doors", "false")
+    s
+}
+
+/// The settings button of the mod list.
+pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui } {
+    let .Some(ev) = marrow.Ui.screen_event() else { return }
+    if ev.kind != marrow.SCREEN_EVENT_OPEN_CONFIG || ev.target_mod_hash != marrow.channel_hash(NS) { return }
+    let .Some(lease) = claim_screen() else { return }
+    defer marrow.state_release<std.Box<Screen>>(move lease)
+    let sl: [Screen] = std.Box.view_of_mut<Screen>(mut lease.value)
+    if marrow.Ui.open_local_screen_ex(CONFIG_SCREEN, marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_MENU_BG) {
+        kit_vanilla.ConfigScreenState.discard(mut sl[0u64].ui)
+    }
+}
+
+/// Draws the settings screen while it is open. Done saves, Cancel or Escape does not.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Save, marrow.Assets } {
+    if !marrow.Ui.gui_screen_open() || marrow.Ui.gui_screen_id() != CONFIG_SCREEN.to_u32() { return }
+    let .Some(lease) = claim_screen() else { return }
+    defer marrow.state_release<std.Box<Screen>>(move lease)
+    let sl: [Screen] = std.Box.view_of_mut<Screen>(mut lease.value)
+    let schema: content.CfgSchema = config_schema()
+    let store: content.CfgStore = content.CfgStore.from_schema(schema)
+    for f in schema.fields {
+        let saved: str = marrow.Save.cfg_get(f.key, "")
+        if !saved.is_empty() {
+            let _: bool = content.CfgStore.set_str(mut store, schema, f.key, saved)
+        }
+    }
+    match kit_vanilla.config_screen(mut sl[0u64].ui, schema, mut store) {
+        .Saved => {
+            for i in 0u64..schema.fields.len() {
+                marrow.Save.cfg_set(schema.fields[i].key, store.values[i])
+            }
+            let _: bool = marrow.Save.cfg_flush()
+            let _: bool = marrow.Ui.close_local_screen()
+        }
+        .Closed => {
+            let _: bool = marrow.Ui.close_local_screen()
+        }
+        _ => {}
+    }
+}

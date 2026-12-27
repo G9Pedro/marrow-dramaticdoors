@@ -1,0 +1,7 @@
+{
+  "parent": "dramaticdoors:block/door_short_split_right",
+  "textures": {
+    "top": "minecraft:block/dark_oak_door_top",
+    "bottom": "minecraft:block/dark_oak_door_bottom"
+  }
+}

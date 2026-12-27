@@ -1,0 +1,111 @@
+namespace dramaticdoors
+
+// A door block as a value: read from the world, changed, written back.
+
+priv const FACINGS: str = "north east south west"
+priv const THIRDS: str = "lower middle upper"
+
+/// One block of one door.
+@derive(Copy, Eq)
+pub struct Door {
+    /// Material number, see `material_name`.
+    pub material: u32
+    /// Three blocks high, or one.
+    pub tall: bool
+    /// 0 north, 1 east, 2 south, 3 west.
+    pub facing: u8
+    /// Whether it stands open.
+    pub open: bool
+    /// Whether this block has a redstone signal.
+    pub powered: bool
+    /// Whether this block holds water.
+    pub wet: bool
+    /// 0 lower, 1 middle, 2 upper. Always 0 for a short door.
+    pub third: u8
+    /// Whether the hinge is on the right.
+    pub right: bool
+}
+
+/// A block position in a dimension.
+@derive(Copy, Eq)
+pub struct Pos {
+    /// Dimension.
+    pub dim: i32
+    /// East.
+    pub x: i32
+    /// Up.
+    pub y: i32
+    /// South.
+    pub z: i32
+}
+
+/// The position `dy` blocks above.
+pub fn up(p: Pos, dy: i32) -> Pos { Pos { dim: p.dim, x: p.x, y: p.y + dy, z: p.z } }
+
+/// The position one block towards `facing`.
+pub fn toward(p: Pos, facing: u8) -> Pos {
+    let dx: i32 = if facing == 1u8 { 1i32 } else if facing == 3u8 { -1i32 } else { 0i32 }
+    let dz: i32 = if facing == 2u8 { 1i32 } else if facing == 0u8 { -1i32 } else { 0i32 }
+    Pos { dim: p.dim, x: p.x + dx, y: p.y, z: p.z + dz }
+}
+
+/// The state string of a door, as the game takes it.
+pub fn state_name(d: Door) -> str {
+    let names: Vec<str> = FACINGS.split(" ")
+    let hinge: str = if d.right { "right" } else { "left" }
+    let thirds: Vec<str> = THIRDS.split(" ")
+    let part: str = if d.tall { ",third=${thirds[std.num.min(d.third, 2u8).to_u64()]}" } else { "" }
+    "$NS:${door_path(d.material, d.tall)}[facing=${names[std.num.min(d.facing, 3u8).to_u64()]},open=${d.open},powered=${d.powered},waterlogged=${d.wet},hinge=$hinge$part]"
+}
+
+/// Reads a state string of one of our doors, `.None` for anything else.
+pub fn parse_state(name: str) -> Option<Door> {
+    if !name.starts_with("dramaticdoors:") { return .None }
+    let rest: str = name[14u64..name.len()].clone()
+    let at: u64 = rest.find("[") catch { NotFound { .. } => return .None }
+    let path: str = rest[0u64..at].clone()
+    let tall: bool = path.starts_with("tall_")
+    if !path.ends_with("_door") || (!tall && !path.starts_with("short_")) { return .None }
+    let start: u64 = if tall { 5u64 } else { 6u64 }
+    if path.len() < start + 5u64 { return .None }
+    let material_part: str = path[start..path.len() - 5u64].clone()
+    let material: u32 = MATERIALS
+    for m in 0u32..MATERIALS {
+        if material_name(m) == material_part { material = m }
+    }
+    if material == MATERIALS { return .None }
+    let d: Door = Door { material: material, tall: tall, facing: 0u8, open: false, powered: false, wet: false, third: 0u8, right: false }
+    let props: str = rest[at + 1u64..rest.len() - 1u64].clone()
+    for kv in props.split(",") {
+        if kv == "facing=east" { d.facing = 1u8 }
+        else if kv == "facing=south" { d.facing = 2u8 }
+        else if kv == "facing=west" { d.facing = 3u8 }
+        else if kv == "open=true" { d.open = true }
+        else if kv == "powered=true" { d.powered = true }
+        else if kv == "waterlogged=true" { d.wet = true }
+        else if kv == "third=middle" { d.third = 1u8 }
+        else if kv == "third=upper" { d.third = 2u8 }
+        else if kv == "hinge=right" { d.right = true }
+    }
+    .Some(d)
+}
+
+/// The door of a block state.
+pub fn door_of(state: u32) -> Option<Door> needs { marrow.WorldRead } {
+    let buf: [u8; 160] = [0u8; 160]
+    let n: i64 = marrow.WorldRead.block_state_name(state, mut buf)
+    if n <= 0i64 || n > 160i64 { return .None }
+    parse_state(std.text.from_utf8_lossy(buf[0u64..n.to_u64()]))
+}
+
+/// The door at a position.
+pub fn read(p: Pos) -> Option<Door> needs { marrow.WorldRead } {
+    door_of(marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z))
+}
+
+/// Puts a door block with the given vanilla update flags.
+pub fn write(p: Pos, d: Door, flags: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if marrow.WorldRead.block_state_id(state_name(d)) is .Some(id) {
+        let _: bool = marrow.WorldWrite.set_block_flags(p.dim, p.x, p.y, p.z, id, flags)
+    }
+}

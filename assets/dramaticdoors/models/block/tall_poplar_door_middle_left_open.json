@@ -1,0 +1,7 @@
+{
+  "parent": "dramaticdoors:block/door_middle_left_open",
+  "textures": {
+    "middle": "minecraft:block/poplar_door_bottom",
+    "particle": "minecraft:block/poplar_door_bottom"
+  }
+}

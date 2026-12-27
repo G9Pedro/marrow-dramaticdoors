@@ -1,0 +1,7 @@
+{
+  "parent": "dramaticdoors:block/door_short_split_left_open",
+  "textures": {
+    "top": "minecraft:block/jungle_door_top",
+    "bottom": "minecraft:block/jungle_door_bottom"
+  }
+}

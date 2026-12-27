@@ -1,0 +1,6 @@
+{
+  "parent": "minecraft:block/door_top_left_open",
+  "textures": {
+    "top": "dramaticdoors:block/tall_oxidized_copper_door_top"
+  }
+}

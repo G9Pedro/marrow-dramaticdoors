@@ -1,0 +1,21 @@
+// Unofficial Marrow port of Dramatic Doors (MIT).
+// Not made by, endorsed by, or affiliated with the upstream authors.
+Mod {
+    id: "dramaticdoors"
+    name: "Dramatic Doors (Unofficial Marrow Port)"
+    version: "0.0.1"
+    description: "Tall doors, three blocks high, and short doors, one block high, for every Minecraft door. Unofficial Marrow port of Dramatic Doors."
+    side: .Both
+    sdk: "^0.3.18"
+    mc: ["26.4.1"]
+    license: "MIT"
+    authors: ["G9Pedro", "Fizzware (upstream)", "Kitteh6660 (upstream)"]
+    repo: "https://github.com/G9Pedro/marrow-dramaticdoors"
+    homepage: "https://github.com/G9Pedro/marrow-dramaticdoors"
+    issues: "https://github.com/G9Pedro/marrow-dramaticdoors/issues"
+    icon: "assets/dramaticdoors/icon.png"
+    has_config_screen: true
+    caps: [.WorldRead, .WorldWrite, .Save, .Hud, .Input, .Assets]
+    hooks: [.BlockPlace, .BlockBreak, .BlockInteract, .BlockEvent, .ServerTick, .WorldLoad, .ScreenLifecycle, .Hud2d, .Shutdown]
+    deps: []
+}

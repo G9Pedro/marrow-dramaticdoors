@@ -1,0 +1,7 @@
+{
+  "parent": "dramaticdoors:block/door_middle_right_open",
+  "textures": {
+    "middle": "dramaticdoors:block/tall_crimson_door_middle",
+    "particle": "dramaticdoors:block/tall_crimson_door_middle"
+  }
+}

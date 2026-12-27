@@ -1,0 +1,7 @@
+{
+  "parent": "dramaticdoors:block/door_short_split_right_open",
+  "textures": {
+    "top": "minecraft:block/oxidized_copper_door_top",
+    "bottom": "minecraft:block/oxidized_copper_door_bottom"
+  }
+}

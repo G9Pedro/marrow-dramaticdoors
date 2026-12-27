@@ -1,0 +1,7 @@
+{
+  "parent": "dramaticdoors:block/door_short_split_right",
+  "textures": {
+    "top": "minecraft:block/warped_door_top",
+    "bottom": "minecraft:block/warped_door_bottom"
+  }
+}

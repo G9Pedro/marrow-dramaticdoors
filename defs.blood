@@ -1,0 +1,254 @@
+namespace dramaticdoors
+
+// One table of materials gives every door: a tall and a short one of each.
+
+/// Namespace of all content, the same as upstream's mod id.
+pub const NS: str = "dramaticdoors"
+
+priv const NAMES: str = "oak spruce birch jungle acacia dark_oak mangrove bamboo cherry crimson warped pale_oak poplar iron copper exposed_copper weathered_copper oxidized_copper waxed_copper waxed_exposed_copper waxed_weathered_copper waxed_oxidized_copper"
+
+/// Number of materials.
+pub const MATERIALS: u32 = 22u32
+/// Material number of iron.
+pub const IRON: u32 = 13u32
+/// Material number of unwaxed, unoxidized copper.
+pub const COPPER: u32 = 14u32
+/// Number of doors: two sizes of every material.
+pub const DOORS: u32 = 44u32
+
+/// Panel of three pixels on one side of the block.
+@derive(Copy, Eq)
+pub enum Side {
+    /// At the low z face.
+    North
+    /// At the high z face.
+    South
+    /// At the low x face.
+    West
+    /// At the high x face.
+    East
+}
+
+/// Name of a material, `"oak"` for material 0.
+pub fn material_name(m: u32) -> str {
+    let names: Vec<str> = NAMES.split(" ")
+    names[std.num.min(m, MATERIALS - 1u32).to_u64()].clone()
+}
+
+/// Whether a material is one of the woods.
+pub fn is_wood(m: u32) -> bool { m < IRON }
+
+/// Whether a material is copper, waxed or not.
+pub fn is_copper(m: u32) -> bool { m >= COPPER }
+
+/// Whether a copper material is waxed.
+pub fn is_waxed(m: u32) -> bool { m >= COPPER + 4u32 }
+
+/// Oxidation of a copper material, `0` to `3`.
+pub fn stage(m: u32) -> u32 { if is_copper(m) { (m - COPPER) % 4u32 } else { 0u32 } }
+
+/// Block number of a door.
+pub fn door_index(m: u32, tall: bool) -> u32 { m * 2u32 + if tall { 1u32 } else { 0u32 } }
+
+/// Path of a door block and item, `"tall_oak_door"`.
+pub fn door_path(m: u32, tall: bool) -> str {
+    let size: str = if tall { "tall" } else { "short" }
+    "${size}_${material_name(m)}_door"
+}
+
+/// Side of the block where the panel of a door is, as upstream's `getShape`.
+/// `facing` is 0 north, 1 east, 2 south, 3 west: the way the player looked when placing.
+pub fn panel(facing: u8, open: bool, right: bool) -> Side {
+    let turned: u8 = if !open { facing } else if right { (facing + 1u8) % 4u8 } else { (facing + 3u8) % 4u8 }
+    match turned {
+        0u8 => .South,
+        1u8 => .West,
+        2u8 => .North,
+        _ => .East,
+    }
+}
+
+/// Box of a panel in quarter pixels. With `inset`, the face at the edge of the block sits a quarter
+/// pixel inside, so a mob that presses on a closed door from outside still counts as inside it.
+pub fn panel_box(side: Side, inset: bool) -> content.QuarterBox {
+    let lo: i16 = if inset { 1i16 } else { 0i16 }
+    let hi: i16 = if inset { 63i16 } else { 64i16 }
+    match side {
+        .North => content.QuarterBox.new(0i16, 0i16, lo, 64i16, 64i16, 12i16),
+        .South => content.QuarterBox.new(0i16, 0i16, 52i16, 64i16, 64i16, hi),
+        .West => content.QuarterBox.new(lo, 0i16, 0i16, 12i16, 64i16, 64i16),
+        .East => content.QuarterBox.new(52i16, 0i16, 0i16, hi, 64i16, 64i16),
+    }
+}
+
+priv fn block_def(m: u32) -> content.BlockDef {
+    let iron: bool = m == IRON
+    let copper: bool = is_copper(m)
+    // Only unwaxed copper that can still oxidize needs random ticks.
+    let ticks: bool = copper && !is_waxed(m) && stage(m) < 3u32
+    let tool_flag: u32 = if is_wood(m) { 0u32 } else { content.BLK_REQUIRES_TOOL }
+    let tick_flag: u32 = if ticks { 0u32 } else { content.BLK_TICKLESS }
+    content.BlockDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        hardness: if iron { 5.0f32 } else { 3.0f32 },
+        blast_res: if iron { 5.0f32 } else if copper { 6.0f32 } else { 3.0f32 },
+        light_level: 0u8,
+        min_tool_tier: content.TOOL_TIER_HAND,
+        tool_kind_mask: if is_wood(m) { content.TOOL_AXE } else { content.TOOL_PICKAXE },
+        render_layer: content.RENDER_CUTOUT,
+        flags: tool_flag | tick_flag | content.BLK_SUB_BOX_SHAPE | content.BLK_NO_SUFFOCATE,
+        state_bits: content.STATE_FACING | content.STATE_OPEN | content.STATE_POWERED | content.STATE_WATERLOGGED,
+        model_id: 0u32, loot_table_id: 0u32,
+        map_color: if iron { 0xFFA7_A7A7u32 } else if copper { 0xFFD8_7F33u32 } else { 0xFF8F_7748u32 },
+    }
+}
+
+priv fn block_sound(m: u32) -> content.BlockSound {
+    let name: str = material_name(m)
+    if m == IRON { return .Iron }
+    if is_copper(m) { return .Copper }
+    if name == "cherry" { return .CherryWood }
+    if name == "bamboo" { return .BambooWood }
+    if name == "crimson" || name == "warped" { return .NetherWood }
+    .Wood
+}
+
+/// Sound of a door of a material opening or closing.
+pub fn door_sound(m: u32, open: bool) -> str {
+    let name: str = material_name(m)
+    let kind: str = if m == IRON {
+        "iron"
+    } else if is_copper(m) {
+        "copper"
+    } else if name == "cherry" {
+        "cherry_wood"
+    } else if name == "bamboo" {
+        "bamboo_wood"
+    } else if name == "crimson" || name == "warped" {
+        "nether_wood"
+    } else {
+        "wooden"
+    }
+    let action: str = if open { "open" } else { "close" }
+    "minecraft:block.${kind}_door.$action"
+}
+
+priv fn is_nether(m: u32) -> bool { material_name(m) == "crimson" || material_name(m) == "warped" }
+
+priv fn block_extras(m: u32, tall: bool) -> content.BlockExtras {
+    let ex: content.BlockExtras = content.block_extras_default()
+    ex.flags = content.MBLX_NEIGHBOR_EVENT | content.MBLX_EMPTY_OCCLUSION | content.MBLX_PROPAGATES_SKYLIGHT
+    // Iron doors are a wall to mobs. Others open for villagers, piglins and witches that press on them.
+    ex.flags |= if m == IRON { content.MBLX_NOT_PATHFINDABLE } else { content.MBLX_ENTITY_INSIDE_EVENT }
+    if tall {
+        ex.flags |= content.MBLX_PLACE_CHECK
+        ex.partner_rule = content.PARTNER_ABOVE
+    }
+    if is_copper(m) && !is_waxed(m) && stage(m) < 3u32 { ex.flags |= content.MBLX_RANDOM_TICKS }
+    if is_wood(m) && !is_nether(m) { ex.flags |= content.MBLX_IGNITED_BY_LAVA | content.MBLX_INSTRUMENT_BASS }
+    ex.push_reaction = content.PUSH_POPPED
+    ex
+}
+
+priv fn shapes(mut pack: content.ContentPackBuilder, m: u32, tall: bool) {
+    let path: str = door_path(m, tall)
+    // The host's facing values are 2 north, 3 south, 4 west, 5 east.
+    let host: [u16; 4] = [2u16, 5u16, 3u16, 4u16]
+    let thirds: u16 = if tall { 3u16 } else { 1u16 }
+    for facing in 0u8..4u8 {
+        for bits in 0u16..8u16 {
+            let open: bool = (bits & 1u16) != 0u16
+            let right: bool = (bits & 4u16) != 0u16
+            let side: Side = panel(facing, open, right)
+            let exact: [content.QuarterBox; 1] = [panel_box(side, false)]
+            let solid: [content.QuarterBox; 1] = [panel_box(side, !open && m != IRON)]
+            for third in 0u16..thirds {
+                let hinge_bit: u16 = if right { 1u16 } else { 0u16 }
+                let tail: u16 = if tall { third | (hinge_bit << 2u16) } else { hinge_bit }
+                let key: u16 = host[facing.to_u64()] | ((bits & 3u16) << 3u16) | (tail << 5u16)
+                let _: bool = pack.set_block_shape_msh2_channel(NS, path, key, content.MSH2_CH_OUTLINE, exact)
+                let _: bool = pack.set_block_shape_msh2_channel(NS, path, key, content.MSH2_CH_RAYCAST, exact)
+                let _: bool = pack.set_block_shape_msh2_channel(NS, path, key, content.MSH2_CH_COLLISION, solid)
+            }
+        }
+    }
+}
+
+priv fn item_def(block: u32) -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        max_stack: 64u16, durability: 0u32, rarity: content.RARITY_COMMON,
+        category: content.ITEM_BLOCK_ITEM, attack_dmg: 0.0f32, attack_speed: 0.0f32,
+        mining_speed: 1.0f32, harvest_tier: 0u8, enchantability: 0u16,
+        armor_slot: content.ARMOR_NONE, armor_pts: 0.0f32, toughness: 0.0f32,
+        knockback_res: 0.0f32, energy_cap: 0u64, nutrition: 0u16, saturation: 0.0f32,
+        flags: 0u32, block_id: block, model_id: 0u32, tab_id: 0u32,
+    }
+}
+
+priv fn prop(name_values: u16, bits: u8) -> content.StatePropSpec {
+    content.StatePropSpec {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32, values_off: 0u32, values_len: 0u32,
+        kind: content.PROP_ENUM, bit_width: bits, value_count: name_values, min_val: 0i16, default_val: 0u16,
+    }
+}
+
+/// Block numbers in the finished pack, which sorts blocks by the hash of their id.
+priv fn block_ranks() -> Vec<u32> {
+    let hashes: Vec<u64> = Vec.new<u64>()
+    for i in 0u32..DOORS {
+        hashes.push(content.id_hash(NS, door_path(i / 2u32, i % 2u32 == 1u32)))
+    }
+    let ranks: Vec<u32> = Vec.new<u32>()
+    for i in 0u64..hashes.len() {
+        let below: u32 = 0u32
+        for h in hashes {
+            if h < hashes[i] { below += 1u32 }
+        }
+        ranks.push(below)
+    }
+    ranks
+}
+
+/// Registers every door block and item and the creative tab.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    let tab: content.CreativeTabDef = content.CreativeTabDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32, title_off: 0u32, title_len: 0u32,
+        icon_item_id: content.CREATIVE_TAB_ICON_NONE, sort_order: 0u16, flags: 0u16,
+    }
+    pack.add_creative_tab_with_icon(NS, "main_tab", "itemGroup.dramaticdoors", tab, NS, "tall_oak_door")
+    pack.add_state_prop(NS, "third", "lower,middle,upper", prop(3u16, 2u8))
+    pack.add_state_prop(NS, "hinge", "left,right", prop(2u16, 1u8))
+    let tall_props: [u64; 2] = [content.id_hash(NS, "third"), content.id_hash(NS, "hinge")]
+    let short_props: [u64; 1] = [content.id_hash(NS, "hinge")]
+    let ranks: Vec<u32> = block_ranks()
+    for m in 0u32..MATERIALS {
+        for size in 0u32..2u32 {
+            let tall: bool = size == 1u32
+            let path: str = door_path(m, tall)
+            let spec: content.BlockWithBase = block_def(m).sound(block_sound(m))
+            pack.add_block_spec(NS, path, spec)
+            if tall {
+                let _: bool = pack.set_block_state_props(NS, path, tall_props)
+            } else {
+                let _: bool = pack.set_block_state_props(NS, path, short_props)
+            }
+            let _: bool = pack.set_block_extras(NS, path, block_extras(m, tall))
+            shapes(mut pack, m, tall)
+            pack.add_item_in_tab(NS, path, item_def(ranks[door_index(m, tall).to_u64()]), NS, "main_tab")
+            // Upstream's fuel values: 100 ticks for a short wooden door, 300 for a tall one.
+            if is_wood(m) && !is_nether(m) {
+                let ex: content.ItemExtras = content.item_extras_empty()
+                ex.fuel_burn_ticks = if tall { 300u32 } else { 100u32 }
+                let _: bool = pack.set_item_extras(NS, path, ex)
+            }
+        }
+    }
+}
+
+/// The `MCNT` content pack of the mod.
+pub fn build_content_defs() -> Vec<u8> {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut b)
+    content.ContentPackBuilder.finish(move b)
+}

@@ -1,0 +1,710 @@
+namespace dramaticdoors
+
+// Tests of the port. The simulator fires no events by itself and has no loot tables, so a test
+// calls each hook as the host does. The loot table of a tall door (lower block only) is data.
+
+priv const PLAYER: u32 = 7u32
+priv const AIR: u32 = 0u32
+priv const STONE: u32 = 1u32
+priv const WATER: u32 = 2u32
+priv const COPPER_BLOCK: u32 = 3u32
+priv const OXIDIZED_BLOCK: u32 = 4u32
+priv const FIRST_DOOR: u32 = 100u32
+
+priv const EXPOSED: u32 = COPPER + 1u32
+priv const WAXED: u32 = COPPER + 4u32
+
+priv fn id(name: str) -> u64 { prim.id_hash_full(name) }
+
+priv fn item_id(m: u32, tall: bool) -> u64 { content.id_hash(NS, door_path(m, tall)) }
+
+priv fn reg(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, state: u32, name: str, flags: u32) {
+    let box: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    marrow.sim_register_block_state(s, state, name, false, 0u32, 0.0f32, box)
+    let f: marrow.BlockFacts = marrow.block_facts_empty()
+    f.flags = flags | marrow.BLOCK_KNOWN
+    marrow.sim_set_block_facts(s, state, f)
+}
+
+/// Registers every state of one door.
+priv fn reg_door(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, next: u32, m: u32, tall: bool) -> u32 {
+    let n: u32 = next
+    let thirds: u8 = if tall { 3u8 } else { 1u8 }
+    for facing in 0u8..4u8 {
+        for bits in 0u32..16u32 {
+            for third in 0u8..thirds {
+                let d: Door = Door {
+                    material: m, tall: tall, facing: facing, open: (bits & 1u32) != 0u32,
+                    powered: (bits & 2u32) != 0u32, wet: (bits & 4u32) != 0u32, third: third,
+                    right: (bits & 8u32) != 0u32,
+                }
+                reg(s, n, state_name(d), 0u32)
+                n += 1u32
+            }
+        }
+    }
+    n
+}
+
+/// Stone floor at 63, a player, and the states of the doors the tests use.
+priv fn world() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let s = marrow.sim_new()
+    reg(s, AIR, "minecraft:air", marrow.BLOCK_AIR | marrow.BLOCK_REPLACEABLE)
+    reg(s, STONE, "minecraft:stone", marrow.BLOCK_FULL_CUBE | marrow.BLOCK_STURDY_UP)
+    reg(s, WATER, "minecraft:water", marrow.BLOCK_REPLACEABLE | marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_SOURCE)
+    reg(s, COPPER_BLOCK, "minecraft:copper_block", 0u32)
+    reg(s, OXIDIZED_BLOCK, "minecraft:oxidized_copper", 0u32)
+    let next: u32 = FIRST_DOOR
+    for (m, tall) in [(0u32, true), (0u32, false), (IRON, true), (COPPER, true), (EXPOSED, true), (WAXED, true)] {
+        next = reg_door(s, next, m, tall)
+    }
+    for x in -1i32..2i32 {
+        for z in -1i32..2i32 {
+            marrow.sim_set_chunk_loaded(s, 0i32, x, z, true)
+        }
+    }
+    for x in -5i32..6i32 {
+        for z in -5i32..6i32 {
+            set(s, x, 63i32, z, STONE)
+        }
+    }
+    let _: ai.EntityId = marrow.sim_add_player(s, PLAYER, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 3.5 })
+    s
+}
+
+priv fn pos(x: i32, y: i32, z: i32) -> Pos { Pos { dim: 0i32, x: x, y: y, z: z } }
+
+priv fn set(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: i32, y: i32, z: i32, state: u32) {
+    provide { marrow.SimHost(s) } { marrow.WorldWrite.set_block(0i32, x, y, z, state) }
+}
+
+priv fn get(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: i32, y: i32, z: i32) -> u32 {
+    provide { marrow.SimHost(s) } { marrow.WorldRead.get_block(0i32, x, y, z) }
+}
+
+priv fn door(m: u32, tall: bool) -> Door {
+    Door { material: m, tall: tall, facing: 0u8, open: false, powered: false, wet: false, third: 0u8, right: false }
+}
+
+priv fn put(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, p: Pos, d: Door) {
+    provide { marrow.SimHost(s) } { write(p, d, marrow.SET_BLOCK_UPDATE_CLIENTS) }
+}
+
+priv fn at(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, p: Pos) -> Option<Door> {
+    provide { marrow.SimHost(s) } { read(p) }
+}
+
+/// Puts a whole door on the floor with its lowest block at `(x, 64, z)`.
+priv fn build(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: i32, z: i32, d: Door) {
+    for i in 0u8..(if d.tall { 3u8 } else { 1u8 }) {
+        let b: Door = d
+        b.third = i
+        put(s, pos(x, 64i32 + i.to_i32(), z), b)
+    }
+}
+
+/// Number of blocks of a door at `(x, 64, z)` that are open.
+priv fn open_parts(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: i32, z: i32) -> u32 {
+    let n: u32 = 0u32
+    for y in 64i32..67i32 {
+        if at(s, pos(x, y, z)) is .Some(d) {
+            if d.open { n += 1u32 }
+        }
+    }
+    n
+}
+
+priv fn standing(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: i32, z: i32) -> u32 {
+    let n: u32 = 0u32
+    for y in 64i32..67i32 {
+        if at(s, pos(x, y, z)) is .Some(_) { n += 1u32 }
+    }
+    n
+}
+
+priv fn drops(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 { st.dropped_items.len() })
+}
+
+priv fn sounds(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 { st.sounds.len() })
+}
+
+priv fn last_sound(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 {
+        if st.sounds.is_empty() { 0u64 } else { st.sounds[st.sounds.len() - 1u64].sound_hash }
+    })
+}
+
+priv fn ctx(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, p: Pos, block: u64, item: u64, flags: u32, player: u32) {
+    marrow.sim_set_event_cancelled(s, false)
+    marrow.sim_set_event_context(s, marrow.EventContext {
+        hook_id: 3u16, face: 1u8, hand: 0u8, flags: flags, dim: 0i32, x: p.x, y: p.y, z: p.z, cx: 0i32, cz: 0i32,
+        player_id: player, block_state_id: get(s, p.x, p.y, p.z), meta_id: 0u32, damage: 0.0f32,
+        block_hash: block, item_hash: item
+    })
+}
+
+/// Right click by the player. Returns whether the mod took the click.
+priv fn click(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, p: Pos, item: u64, flags: u32) -> bool {
+    ctx(s, p, 0u64, item, flags, PLAYER)
+    provide { marrow.SimHost(s) } { on_block_interact() }
+    marrow.sim_event_cancelled(s)
+}
+
+priv fn click_at(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, p: Pos, item: u64, face: u8, x: f32, z: f32) {
+    ctx(s, p, 0u64, item, 0u32, PLAYER)
+    let e: marrow.EventContext = provide { marrow.SimHost(s) } { marrow.Core.event_context() }
+    e.face = face
+    marrow.sim_set_event_context(s, e)
+    marrow.sim_set_event_hit(s, .Some(marrow.event_hit_new(x, 1.0f32, z, false)))
+    provide { marrow.SimHost(s) } { on_block_interact() }
+}
+
+priv fn tick(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    provide { marrow.SimHost(s) } { on_server_tick() }
+}
+
+/// The break of one block: the hook, then the block is gone, then the next tick.
+priv fn break_at(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, p: Pos, block: u64, flags: u32, player: u32) {
+    ctx(s, p, block, 0u64, flags, player)
+    provide { marrow.SimHost(s) } { on_block_break() }
+    set(s, p.x, p.y, p.z, AIR)
+    tick(s)
+}
+
+priv fn bev(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, kind: u8, p: Pos, aux: u8, entity: u64) -> u32 {
+    let ev: marrow.BlockHookEvent = marrow.block_hook_event_empty()
+    ev.kind = kind
+    ev.x = p.x
+    ev.y = p.y
+    ev.z = p.z
+    ev.aux = aux
+    ev.state = get(s, p.x, p.y, p.z)
+    ev.entity_id = entity
+    marrow.sim_set_block_event(s, .Some(ev))
+    provide { marrow.SimHost(s) } { on_block_event() }
+    let flags: u32 = if marrow.sim_take_block_event_reply(s) is .Some(rep) { rep.flags } else { 0u32 }
+    flags
+}
+
+priv fn signal(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, p: Pos, strength: u8) {
+    let _: u32 = bev(s, marrow.BEV_NEIGHBOR_CHANGED, p, strength, 0u64)
+}
+
+priv fn done(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    provide { marrow.SimHost(s) } { on_shutdown() }
+}
+
+/// The player places a door item: the host puts the lower block turned towards the player.
+priv fn place(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, p: Pos, m: u32, tall: bool, look: u8) {
+    let d: Door = door(m, tall)
+    d.facing = (look + 2u8) % 4u8
+    put(s, p, d)
+    ctx(s, p, item_id(m, tall), item_id(m, tall), 0u32, PLAYER)
+    provide { marrow.SimHost(s) } { on_block_place() }
+}
+
+priv fn placed(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, p: Pos) -> Door {
+    if at(s, p) is .Some(d) { d } else { door(MATERIALS - 1u32, false) }
+}
+
+priv fn hold(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, item: u64, count: i64) {
+    provide { marrow.SimHost(s) } {
+        let _: bool = marrow.WorldWrite.set_player_slot(PLAYER, 0u16, marrow.StackHandle { key: resource.key_from_bits(item), amount: count, aux_val: 0u64 })
+    }
+}
+
+priv fn held(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> i64 {
+    provide { marrow.SimHost(s) } { marrow.WorldRead.player_slot_get(PLAYER, 0u16).amount }
+}
+
+test "a state string gives the same door back" {
+    let d: Door = Door { material: WAXED + 3u32, tall: true, facing: 3u8, open: true, powered: true, wet: true, third: 2u8, right: true }
+    assert parse_state(state_name(d)) is .Some(e) && e == d
+    let low: Door = door(0u32, false)
+    assert parse_state(state_name(low)) is .Some(f) && f == low
+    for bad in ["minecraft:oak_door[facing=north]", "dramaticdoors:tall__door[a=b]", "dramaticdoors:tall_glass_door[a=b]", "dramaticdoors:x[a=b]", "dramaticdoors:tall_oak_door", ""] {
+        assert parse_state(bad) is .None
+    }
+}
+
+test "every door of Minecraft is there, tall and short, with pale oak and poplar" {
+    let raw: Vec<u8> = build_content_defs()
+    let .Ok(view) = content.ContentPackView.open(raw.view_of()) else { assert false; return }
+    assert view.count(content.TBL_BLOCK) == DOORS
+    assert view.count(content.TBL_ITEM) == DOORS
+    assert view.count(content.TBL_CREATIVE_TAB) == 1u32
+    for path in ["tall_pale_oak_door", "short_poplar_door", "tall_waxed_oxidized_copper_door"] {
+        assert content.find_index(raw.view_of(), content.TBL_BLOCK, id("$NS:$path")) is .Some(_)
+    }
+    let .Some(iron) = content.find_index(raw.view_of(), content.TBL_BLOCK, id("$NS:tall_iron_door")) else { assert false; return }
+    let .Some(oak) = content.find_index(raw.view_of(), content.TBL_BLOCK, id("$NS:tall_oak_door")) else { assert false; return }
+    let .Some(ix) = view.block_extras(raw.view_of(), iron) else { assert false; return }
+    let .Some(ox) = view.block_extras(raw.view_of(), oak) else { assert false; return }
+    assert (ix.flags & content.MBLX_NOT_PATHFINDABLE) != 0u32 && (ix.flags & content.MBLX_ENTITY_INSIDE_EVENT) == 0u32
+    assert (ox.flags & content.MBLX_ENTITY_INSIDE_EVENT) != 0u32 && ox.partner_rule == content.PARTNER_ABOVE
+    assert ox.push_reaction == content.PUSH_POPPED
+}
+
+test "a closed panel is on the side upstream puts it, an open one swings by the hinge" {
+    // Facing north the closed door is on the south side, open on the hinge side.
+    assert panel(0u8, false, false) == Side.South
+    assert panel(0u8, true, false) == Side.East
+    assert panel(0u8, true, true) == Side.West
+    assert panel(1u8, false, false) == Side.West
+    assert panel(1u8, true, false) == Side.South
+    assert panel(1u8, true, true) == Side.North
+    assert panel(2u8, false, true) == Side.North
+    assert panel(2u8, true, false) == Side.West
+    assert panel(3u8, false, false) == Side.East
+    assert panel(3u8, true, true) == Side.South
+    assert panel_box(.South, false) == content.QuarterBox.new(0i16, 0i16, 52i16, 64i16, 64i16, 64i16)
+    assert panel_box(.South, true) == content.QuarterBox.new(0i16, 0i16, 52i16, 64i16, 64i16, 63i16)
+}
+
+test "a placed tall door gets all three blocks, facing the way the player looks" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    place(s, pos(0i32, 64i32, 0i32), 0u32, true, 1u8)
+    for i in 0u8..3u8 {
+        let d: Door = placed(s, pos(0i32, 64i32 + i.to_i32(), 0i32))
+        assert d.material == 0u32 && d.third == i && d.facing == 1u8 && !d.open && !d.right
+    }
+    tick(s)
+    assert standing(s, 0i32, 0i32) == 3u32 && drops(s) == 0u64
+    done(s)
+}
+
+priv fn refused(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, p: Pos, who: u64) -> bool {
+    (bev(s, marrow.BEV_PLACE_CHECK, p, 0u8, who) & marrow.BEV_REPLY_CANCEL) != 0u32
+}
+
+test "a player who may not build at the top gets the door back" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_player_may_interact(s, PLAYER, 0i32, 0i32, 66i32, 0i32, false)
+    place(s, pos(0i32, 64i32, 0i32), 0u32, true, 0u8)
+    assert get(s, 0i32, 65i32, 0i32) == AIR && get(s, 0i32, 66i32, 0i32) == AIR
+    tick(s)
+    assert standing(s, 0i32, 0i32) == 0u32 && drops(s) == 1u64
+    done(s)
+}
+
+test "a tall door needs a floor and two free blocks above" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    let p: Pos = pos(0i32, 64i32, 0i32)
+    let eid: ai.EntityId = marrow.sim_add_player(s, 8u32, 0i32, marrow.Vec3d { x: 0.5, y: 64.0, z: 3.5 })
+    assert !refused(s, p, eid.bits)
+    set(s, 0i32, 66i32, 0i32, STONE)
+    assert refused(s, p, eid.bits)
+    set(s, 0i32, 66i32, 0i32, AIR)
+    set(s, 0i32, 65i32, 0i32, STONE)
+    assert refused(s, p, eid.bits)
+    set(s, 0i32, 65i32, 0i32, WATER)
+    assert !refused(s, p, eid.bits)
+    set(s, 0i32, 63i32, 0i32, AIR)
+    assert refused(s, p, eid.bits)
+    set(s, 0i32, 63i32, 0i32, STONE)
+    // The highest block of the world is 65: no room for the third block.
+    let w: marrow.WorldInfo = marrow.world_info_empty()
+    w.min_y = -64i32
+    w.height = 130i32
+    marrow.sim_set_world_info(s, 0i32, w)
+    assert refused(s, p, eid.bits)
+    w.height = 131i32
+    marrow.sim_set_world_info(s, 0i32, w)
+    assert !refused(s, p, eid.bits)
+    done(s)
+}
+
+test "the hinge turns away from a like door, to solid blocks, and else to the clicked half" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    // Looking north, the block to the right is at +x.
+    set(s, 1i32, 64i32, 0i32, STONE)
+    place(s, pos(0i32, 64i32, 0i32), 0u32, true, 0u8)
+    assert placed(s, pos(0i32, 64i32, 0i32)).right
+    // The next door beside it mirrors it.
+    place(s, pos(-1i32, 64i32, 0i32), 0u32, true, 0u8)
+    assert !placed(s, pos(-1i32, 64i32, 0i32)).right
+    place(s, pos(-2i32, 64i32, 3i32), 0u32, true, 0u8)
+    place(s, pos(-1i32, 64i32, 3i32), 0u32, true, 0u8)
+    assert placed(s, pos(-1i32, 64i32, 3i32)).right
+    // Nothing around: a click on the right half of the floor.
+    click_at(s, pos(3i32, 63i32, -3i32), item_id(0u32, true), 1u8, 0.8f32, 0.5f32)
+    place(s, pos(3i32, 64i32, -3i32), 0u32, true, 0u8)
+    assert placed(s, pos(3i32, 64i32, -3i32)).right
+    click_at(s, pos(3i32, 63i32, 4i32), item_id(0u32, true), 1u8, 0.2f32, 0.5f32)
+    place(s, pos(3i32, 64i32, 4i32), 0u32, true, 0u8)
+    assert !placed(s, pos(3i32, 64i32, 4i32)).right
+    done(s)
+}
+
+test "a short door is one block and turns to the side it was set against" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    place(s, pos(0i32, 64i32, 0i32), 0u32, false, 0u8)
+    assert placed(s, pos(0i32, 64i32, 0i32)).facing == 0u8
+    assert get(s, 0i32, 65i32, 0i32) == AIR
+    // Looking north and clicking the south face of a wall: the door turns round.
+    set(s, 3i32, 65i32, -1i32, STONE)
+    click_at(s, pos(3i32, 65i32, -1i32), item_id(0u32, false), 3u8, 0.5f32, 1.0f32)
+    place(s, pos(3i32, 65i32, 0i32), 0u32, false, 0u8)
+    let d: Door = placed(s, pos(3i32, 65i32, 0i32))
+    assert d.facing == 2u8
+    done(s)
+}
+
+test "a command places only what it says" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    let p: Pos = pos(0i32, 64i32, 0i32)
+    put(s, p, door(0u32, true))
+    ctx(s, p, item_id(0u32, true), 0u64, 0u32, 0u32)
+    provide { marrow.SimHost(s) } { on_block_place() }
+    assert get(s, 0i32, 65i32, 0i32) == AIR
+    done(s)
+}
+
+test "water stays in a placed door unless the option is off" {
+    for on in [true, false] {
+        let s = world()
+        defer marrow.sim_close(move s)
+        if !on {
+            provide { marrow.SimHost(s) } { marrow.Save.cfg_set("waterloggable_doors", "false") }
+        }
+        set(s, 0i32, 65i32, 0i32, WATER)
+        place(s, pos(0i32, 64i32, 0i32), 0u32, true, 0u8)
+        assert placed(s, pos(0i32, 65i32, 0i32)).wet == on
+        assert !placed(s, pos(0i32, 64i32, 0i32)).wet
+        done(s)
+    }
+}
+
+test "breaking any block of a tall door removes it all and gives exactly one door" {
+    for part in 0i32..3i32 {
+        let s = world()
+        defer marrow.sim_close(move s)
+        build(s, 0i32, 0i32, door(0u32, true))
+        break_at(s, pos(0i32, 64i32 + part, 0i32), item_id(0u32, true), 0u32, PLAYER)
+        assert standing(s, 0i32, 0i32) == 0u32
+        // The lower block gives its item through the loot table, the others through the mod.
+        assert drops(s) == (if part == 0i32 { 0u64 } else { 1u64 })
+        tick(s)
+        assert drops(s) == (if part == 0i32 { 0u64 } else { 1u64 })
+        done(s)
+    }
+}
+
+test "a creative break and a break without the needed tool give nothing" {
+    for part in 0i32..3i32 {
+        for (m, flags) in [(0u32, marrow.EV_FLAG_CREATIVE | marrow.EV_FLAG_CAN_HARVEST), (IRON, 0u32)] {
+            let s = world()
+            defer marrow.sim_close(move s)
+            build(s, 0i32, 0i32, door(m, true))
+            break_at(s, pos(0i32, 64i32 + part, 0i32), item_id(m, true), flags, PLAYER)
+            assert standing(s, 0i32, 0i32) == 0u32 && drops(s) == 0u64
+            done(s)
+        }
+    }
+    let s = world()
+    defer marrow.sim_close(move s)
+    build(s, 0i32, 0i32, door(IRON, true))
+    break_at(s, pos(0i32, 66i32, 0i32), item_id(IRON, true), marrow.EV_FLAG_CAN_HARVEST, PLAYER)
+    assert drops(s) == 1u64
+    done(s)
+}
+
+test "a refused break leaves the door and gives nothing" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    build(s, 0i32, 0i32, door(0u32, true))
+    ctx(s, pos(0i32, 65i32, 0i32), item_id(0u32, true), 0u64, 0u32, PLAYER)
+    provide { marrow.SimHost(s) } { on_block_break() }
+    tick(s)
+    assert standing(s, 0i32, 0i32) == 3u32 && drops(s) == 0u64
+    done(s)
+}
+
+test "an explosion gives one door at most" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    // Only the top goes: the rest follows and gives the item.
+    build(s, 0i32, 0i32, door(0u32, true))
+    let top: u32 = get(s, 0i32, 66i32, 0i32)
+    set(s, 0i32, 66i32, 0i32, AIR)
+    ctx(s, pos(0i32, 66i32, 0i32), item_id(0u32, true), 0u64, marrow.EV_FLAG_COMMITTED, 0u32)
+    let e: marrow.EventContext = provide { marrow.SimHost(s) } { marrow.Core.event_context() }
+    e.block_state_id = top
+    marrow.sim_set_event_context(s, e)
+    provide { marrow.SimHost(s) } { on_block_break() }
+    signal(s, pos(0i32, 65i32, 0i32), 0u8)
+    tick(s)
+    assert standing(s, 0i32, 0i32) == 0u32 && drops(s) == 1u64
+    // The lower block goes: its own loot table gave the item.
+    build(s, 0i32, 0i32, door(0u32, true))
+    set(s, 0i32, 64i32, 0i32, AIR)
+    signal(s, pos(0i32, 65i32, 0i32), 0u8)
+    tick(s)
+    assert standing(s, 0i32, 0i32) == 0u32 && drops(s) == 1u64
+    done(s)
+}
+
+test "a tall door without its floor pops once, however many events come" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    build(s, 0i32, 0i32, door(0u32, true))
+    signal(s, pos(0i32, 64i32, 0i32), 0u8)
+    tick(s)
+    assert standing(s, 0i32, 0i32) == 3u32
+    set(s, 0i32, 63i32, 0i32, AIR)
+    signal(s, pos(0i32, 64i32, 0i32), 0u8)
+    signal(s, pos(0i32, 64i32, 0i32), 0u8)
+    signal(s, pos(0i32, 65i32, 0i32), 0u8)
+    tick(s)
+    tick(s)
+    assert standing(s, 0i32, 0i32) == 0u32 && drops(s) == 1u64
+    done(s)
+}
+
+test "a removed waterlogged block leaves its water" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    let d: Door = door(0u32, true)
+    d.wet = true
+    build(s, 0i32, 0i32, d)
+    break_at(s, pos(0i32, 66i32, 0i32), item_id(0u32, true), 0u32, PLAYER)
+    assert get(s, 0i32, 64i32, 0i32) == WATER && get(s, 0i32, 65i32, 0i32) == WATER
+    done(s)
+}
+
+test "a hand opens and closes all blocks with the sound of the material" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    build(s, 0i32, 0i32, door(0u32, true))
+    assert click(s, pos(0i32, 65i32, 0i32), 0u64, 0u32)
+    assert open_parts(s, 0i32, 0i32) == 3u32
+    assert last_sound(s) == id("minecraft:block.wooden_door.open")
+    assert click(s, pos(0i32, 66i32, 0i32), id("minecraft:stick"), 0u32)
+    assert open_parts(s, 0i32, 0i32) == 0u32
+    assert last_sound(s) == id("minecraft:block.wooden_door.close")
+    build(s, 2i32, 0i32, door(COPPER, true))
+    assert click(s, pos(2i32, 64i32, 0i32), 0u64, 0u32)
+    assert last_sound(s) == id("minecraft:block.copper_door.open")
+    build(s, 4i32, 0i32, door(0u32, false))
+    assert click(s, pos(4i32, 64i32, 0i32), 0u64, 0u32)
+    assert open_parts(s, 4i32, 0i32) == 1u32
+    done(s)
+}
+
+test "iron doors, spectators, protected blocks and sneaking with an item do not open" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    build(s, 0i32, 0i32, door(IRON, true))
+    assert !click(s, pos(0i32, 65i32, 0i32), 0u64, 0u32)
+    build(s, 2i32, 0i32, door(0u32, true))
+    // Bit 0 of the flags: the player sneaks.
+    assert !click(s, pos(2i32, 65i32, 0i32), id("minecraft:stick"), 1u32)
+    assert click(s, pos(2i32, 65i32, 0i32), 0u64, 1u32)
+    assert click(s, pos(2i32, 65i32, 0i32), 0u64, 0u32)
+    marrow.sim_set_player_may_interact(s, PLAYER, 0i32, 2i32, 65i32, 0i32, false)
+    assert !click(s, pos(2i32, 65i32, 0i32), 0u64, 0u32)
+    marrow.sim_set_player_may_interact(s, PLAYER, 0i32, 2i32, 65i32, 0i32, true)
+    let v: marrow.PlayerVitals = marrow.player_vitals_empty()
+    v.game_mode = marrow.GAME_MODE_SPECTATOR
+    marrow.sim_set_player_vitals(s, PLAYER, .Some(v))
+    assert !click(s, pos(2i32, 65i32, 0i32), 0u64, 0u32)
+    assert open_parts(s, 0i32, 0i32) == 0u32 && open_parts(s, 2i32, 0i32) == 0u32
+    done(s)
+}
+
+test "sneaking with an item in the off hand leaves the door to the item" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    build(s, 0i32, 0i32, door(0u32, true))
+    provide { marrow.SimHost(s) } {
+        let _: bool = marrow.WorldWrite.set_player_slot(PLAYER, 40u16, marrow.StackHandle { key: resource.key_from_bits(id("minecraft:torch")), amount: 1i64, aux_val: 0u64 })
+    }
+    // The main hand is empty and is asked first.
+    assert !click(s, pos(0i32, 65i32, 0i32), 0u64, 1u32)
+    assert open_parts(s, 0i32, 0i32) == 0u32
+    assert click(s, pos(0i32, 65i32, 0i32), 0u64, 0u32)
+    done(s)
+}
+
+test "a double door leaves alone a second door the player may not use" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } { marrow.Save.cfg_set("double_doors", "true") }
+    build(s, 0i32, 0i32, door(0u32, true))
+    let other: Door = door(0u32, true)
+    other.right = true
+    build(s, 1i32, 0i32, other)
+    marrow.sim_set_player_may_interact(s, PLAYER, 0i32, 1i32, 64i32, 0i32, false)
+    assert click(s, pos(0i32, 65i32, 0i32), 0u64, 0u32)
+    assert open_parts(s, 0i32, 0i32) == 3u32 && open_parts(s, 1i32, 0i32) == 0u32
+    done(s)
+}
+
+test "redstone at any block opens the door until the last signal goes" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    build(s, 0i32, 0i32, door(IRON, true))
+    signal(s, pos(0i32, 66i32, 0i32), 15u8)
+    assert open_parts(s, 0i32, 0i32) == 3u32
+    assert last_sound(s) == id("minecraft:block.iron_door.open")
+    signal(s, pos(0i32, 64i32, 0i32), 3u8)
+    signal(s, pos(0i32, 66i32, 0i32), 0u8)
+    assert open_parts(s, 0i32, 0i32) == 3u32
+    let before: u64 = sounds(s)
+    signal(s, pos(0i32, 64i32, 0i32), 0u8)
+    assert open_parts(s, 0i32, 0i32) == 0u32 && sounds(s) == before + 1u64
+    // A neighbor change without a new signal does not close a door opened by hand.
+    build(s, 2i32, 0i32, door(0u32, true))
+    assert click(s, pos(2i32, 64i32, 0i32), 0u64, 0u32)
+    signal(s, pos(2i32, 65i32, 0i32), 0u8)
+    assert open_parts(s, 2i32, 0i32) == 3u32
+    done(s)
+}
+
+test "a door placed next to a signal opens two ticks later" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } { marrow.WorldWrite.redstone_set(0i32, 0i32, 65i32, 0i32, 15u8) }
+    place(s, pos(0i32, 64i32, 0i32), 0u32, true, 0u8)
+    tick(s)
+    tick(s)
+    tick(s)
+    assert open_parts(s, 0i32, 0i32) == 3u32
+    done(s)
+}
+
+test "mirrored doors open together only with the option" {
+    for on in [true, false] {
+        let s = world()
+        defer marrow.sim_close(move s)
+        if on {
+            provide { marrow.SimHost(s) } { marrow.Save.cfg_set("double_doors", "true") }
+        }
+        build(s, 0i32, 0i32, door(0u32, true))
+        let other: Door = door(0u32, true)
+        other.right = true
+        // Facing north, the hinge of the left door is at -x, so its pair is at +x.
+        build(s, 1i32, 0i32, other)
+        assert click(s, pos(0i32, 66i32, 0i32), 0u64, 0u32)
+        assert open_parts(s, 0i32, 0i32) == 3u32
+        assert open_parts(s, 1i32, 0i32) == (if on { 3u32 } else { 0u32 })
+        assert click(s, pos(1i32, 64i32, 0i32), 0u64, 0u32)
+        assert open_parts(s, 1i32, 0i32) == (if on { 0u32 } else { 3u32 })
+        done(s)
+    }
+}
+
+test "villagers open a wooden door they press on and close it when they leave" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    let spot: marrow.Vec3d = marrow.Vec3d { x: 0.5, y: 64.0, z: 0.3 }
+    let villager: ai.EntityId = marrow.sim_add_entity(s, "minecraft:villager", 0i32, spot, 0.3f32, 1.95f32, 20.0f32)
+    let zombie: ai.EntityId = marrow.sim_add_entity(s, "minecraft:zombie", 0i32, spot, 0.3f32, 1.95f32, 20.0f32)
+    let p: Pos = pos(0i32, 64i32, 0i32)
+    build(s, 0i32, 0i32, door(IRON, true))
+    let _: u32 = bev(s, marrow.BEV_ENTITY_INSIDE, p, 0u8, villager.bits)
+    assert open_parts(s, 0i32, 0i32) == 0u32
+    build(s, 0i32, 0i32, door(0u32, true))
+    let _: u32 = bev(s, marrow.BEV_ENTITY_INSIDE, p, 0u8, zombie.bits)
+    assert open_parts(s, 0i32, 0i32) == 0u32
+    let _: u32 = bev(s, marrow.BEV_ENTITY_INSIDE, p, 0u8, villager.bits)
+    assert open_parts(s, 0i32, 0i32) == 3u32
+    for _ in 0u32..10u32 {
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| { st.frame += 1u64 })
+        tick(s)
+    }
+    assert open_parts(s, 0i32, 0i32) == 3u32
+    provide { marrow.SimHost(s) } { assert marrow.WorldWrite.entity_set_pose(villager, 4.5, 64.0, 4.5, 0.0f32, 0.0f32) }
+    for _ in 0u32..10u32 {
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| { st.frame += 1u64 })
+        tick(s)
+    }
+    assert open_parts(s, 0i32, 0i32) == 0u32
+    done(s)
+}
+
+test "honeycomb waxes copper and an axe takes the wax off, then scrapes" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    let comb: u64 = id("minecraft:honeycomb")
+    let axe: u64 = id("minecraft:iron_axe")
+    marrow.sim_add_tag(s, id("minecraft:axes"), resource.key_from_bits(axe))
+    build(s, 0i32, 0i32, door(COPPER, true))
+    hold(s, comb, 3i64)
+    // Without sneaking the door just opens.
+    assert click(s, pos(0i32, 65i32, 0i32), comb, 0u32)
+    assert placed(s, pos(0i32, 65i32, 0i32)).material == COPPER && held(s) == 3i64
+    assert click(s, pos(0i32, 65i32, 0i32), comb, 1u32)
+    for y in 64i32..67i32 {
+        let d: Door = placed(s, pos(0i32, y, 0i32))
+        assert d.material == WAXED && d.open && d.third.to_i32() == y - 64i32
+    }
+    assert held(s) == 2i64 && last_sound(s) == id("minecraft:item.honeycomb.wax_on")
+    assert !click(s, pos(0i32, 65i32, 0i32), comb, 1u32)
+    assert click(s, pos(0i32, 66i32, 0i32), axe, 1u32)
+    assert placed(s, pos(0i32, 64i32, 0i32)).material == COPPER
+    assert last_sound(s) == id("minecraft:item.axe.wax_off")
+    // Nothing left to scrape on new copper.
+    assert !click(s, pos(0i32, 66i32, 0i32), axe, 1u32)
+    build(s, 2i32, 0i32, door(EXPOSED, true))
+    assert click(s, pos(2i32, 64i32, 0i32), axe, 1u32)
+    assert placed(s, pos(2i32, 66i32, 0i32)).material == COPPER
+    assert last_sound(s) == id("minecraft:item.axe.scrape")
+    build(s, 4i32, 0i32, door(COPPER, true))
+    marrow.sim_set_player_may_interact(s, PLAYER, 0i32, 4i32, 64i32, 0i32, false)
+    assert !click(s, pos(4i32, 64i32, 0i32), comb, 1u32)
+    assert placed(s, pos(4i32, 64i32, 0i32)).material == COPPER
+    done(s)
+}
+
+/// Random ticks on a block until its copper changes, at most `tries`.
+priv fn oxidizes(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, p: Pos, tries: u64) -> bool {
+    let before: u32 = placed(s, p).material
+    for t in 0u64..tries {
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| { st.frame = t })
+        let _: u32 = bev(s, marrow.BEV_RANDOM_TICK, p, 0u8, 0u64)
+        if placed(s, p).material != before { return true }
+    }
+    false
+}
+
+test "copper oxidizes from the lower block and less oxidized copper nearby holds it back" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    let p: Pos = pos(0i32, 64i32, 0i32)
+    build(s, 0i32, 0i32, door(COPPER, true))
+    assert !oxidizes(s, pos(0i32, 65i32, 0i32), 400u64)
+    assert oxidizes(s, p, 400u64)
+    for y in 64i32..67i32 { assert placed(s, pos(0i32, y, 0i32)).material == EXPOSED }
+    // New copper two blocks away stops an exposed door.
+    set(s, 2i32, 64i32, 0i32, COPPER_BLOCK)
+    assert !oxidizes(s, p, 2000u64)
+    set(s, 2i32, 64i32, 0i32, OXIDIZED_BLOCK)
+    build(s, 0i32, 0i32, door(WAXED, true))
+    assert !oxidizes(s, p, 400u64)
+    done(s)
+}
+
+test "a new world forgets what was noted, and doors keep working after a reload" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    build(s, 0i32, 0i32, door(0u32, true))
+    set(s, 0i32, 63i32, 0i32, AIR)
+    signal(s, pos(0i32, 64i32, 0i32), 0u8)
+    provide { marrow.SimHost(s) } { on_world_load() }
+    tick(s)
+    assert standing(s, 0i32, 0i32) == 3u32
+    set(s, 0i32, 63i32, 0i32, STONE)
+    provide { marrow.SimHost(s) } { on_shutdown() }
+    assert click(s, pos(0i32, 66i32, 0i32), 0u64, 0u32)
+    assert open_parts(s, 0i32, 0i32) == 3u32
+    done(s)
+}
