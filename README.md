@@ -6,6 +6,8 @@
 ![Dramatic Doors in the game](./docs/cover.webp)
 
 ![closeup](./docs/closeup.webp)
+
+![items](./docs/items.webp)
 <!-- /pictures -->
 
 Tall doors, three blocks high, and short doors, one block high, for every Minecraft door: the woods
@@ -30,6 +32,8 @@ of [Dramatic Doors](https://github.com/Kitteh6660/DramaticDoors). The code was w
 ## Better than the original
 
 - Double doors can open together without a second mod.
+- The doors and their item icons are built from parts of Minecraft's own door pictures in your game, so a resource
+  pack that changes Minecraft's doors changes these too.
 
 ## Install
 

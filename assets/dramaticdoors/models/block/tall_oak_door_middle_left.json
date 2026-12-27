@@ -1,7 +1,1 @@
-{
-  "parent": "dramaticdoors:block/door_middle_left",
-  "textures": {
-    "middle": "dramaticdoors:block/tall_oak_door_middle",
-    "particle": "dramaticdoors:block/tall_oak_door_middle"
-  }
-}
+{"ambientocclusion":false,"textures":{"top":"minecraft:block/oak_door_top","particle":"#top"},"elements":[{"from":[0,14,0],"to":[3,16,16],"faces":{"north":{"uv":[3,10,0,12],"texture":"#top","cullface":"north"},"south":{"uv":[0,10,3,12],"texture":"#top","cullface":"south"},"west":{"uv":[0,10,16,12],"texture":"#top","cullface":"west"},"east":{"uv":[16,10,0,12],"texture":"#top"}}},{"from":[0,10,0],"to":[3,14,16],"faces":{"north":{"uv":[3,7,0,11],"texture":"#top","cullface":"north"},"south":{"uv":[0,7,3,11],"texture":"#top","cullface":"south"},"west":{"uv":[0,7,16,11],"texture":"#top","cullface":"west"},"east":{"uv":[16,7,0,11],"texture":"#top"}}},{"from":[0,7,0],"to":[3,10,16],"faces":{"north":{"uv":[3,3,0,6],"texture":"#top","cullface":"north"},"south":{"uv":[0,3,3,6],"texture":"#top","cullface":"south"},"west":{"uv":[0,3,16,6],"texture":"#top","cullface":"west"},"east":{"uv":[16,3,0,6],"texture":"#top"}}},{"from":[0,0,0],"to":[3,7,16],"faces":{"north":{"uv":[3,9,0,16],"texture":"#top","cullface":"north"},"south":{"uv":[0,9,3,16],"texture":"#top","cullface":"south"},"west":{"uv":[0,9,16,16],"texture":"#top","cullface":"west"},"east":{"uv":[16,9,0,16],"texture":"#top"}}}]}

@@ -13,4 +13,5 @@ Changes made in this port:
 - Code written new in Blood for Marrow SDK `0.3.15` and Minecraft `26.4.1`.
 - Only the doors of Minecraft's own materials are kept.
 - Block states, models, recipes, loot tables and tags generated for Minecraft `26.4.1`.
-- Textures that are mostly Minecraft's are not included.
+- No door textures are included: they were mostly Minecraft's pixels. The models made for this port show parts of
+  the game's own textures.

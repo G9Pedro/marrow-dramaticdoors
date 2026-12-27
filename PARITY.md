@@ -39,7 +39,6 @@ Upstream: [Kitteh6660/DramaticDoors](https://github.com/Kitteh6660/DramaticDoors
 
 ## Textures
 
-Upstream's textures are drawn from Minecraft's. Those that are mostly Minecraft's pixels are not
-shipped: the models use the `minecraft:` textures, and ten short doors are built from the two halves
-of Minecraft's door. Poplar has no upstream art and uses Minecraft's poplar textures.
-The rest are upstream's files under MIT.
+No door picture is shipped. Upstream's textures are drawn from Minecraft's, so the block and item models take
+parts of the game's own door textures instead (`uv` crops), arranged to look like upstream's. A few small details,
+such as some handles, differ. Poplar has no upstream art and uses Minecraft's poplar textures.

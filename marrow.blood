@@ -3,7 +3,7 @@
 Mod {
     id: "dramaticdoors"
     name: "Dramatic Doors (Unofficial Marrow Port)"
-    version: "0.0.1"
+    version: "0.0.2"
     description: "Tall doors, three blocks high, and short doors, one block high, for every Minecraft door. Unofficial Marrow port of Dramatic Doors."
     side: .Both
     sdk: "^0.3.18"
